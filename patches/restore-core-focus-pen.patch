@@ -1,0 +1,44 @@
+diff --git a/scripts/build-boot-runtime.py b/scripts/build-boot-runtime.py
+index 0ddd1ef..70ae642 100644
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -770,13 +770,25 @@ def main():
+             candidate.replace(addon)
+         if request.get('fingerprint'):
+             addon = build_fingerprint_runtime(request, addon, work, out)
++        if request.get('focus_pen'):
++            if request.get('target') != 'macos27' or addon is None:
++                raise ValueError('Focus Pen needs a macOS runtime addon')
++            pen = work / 'focus-pen'
++            run(sys.executable, Path(request['device']) / 'scripts/build-focus-pen.py', '--out', pen)
++            (out / 'focus-pen-service.json').write_bytes((pen / 'manifest.json').read_bytes())
++            candidate = work / 'focus-pen-addon.bin'
++            script('addon-add-dir.py', addon, candidate, 'bin', pen / 'bin',
++                   'Applications', pen / 'Applications', 'Library/LaunchDaemons', pen / 'Library/LaunchDaemons',
++                   'Library/LaunchAgents', pen / 'Library/LaunchAgents')
++            addon = out / 'focus-pen-addon.bin'
++            candidate.replace(addon)
+         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
+                                   or apple_auth_report is not None
+                                   or absent_report is not None or music_report is not None or ids_report is not None
+                                   or airdrop_report is not None or corefp_report is not None
+                                   or power_bridge_report is not None
+                                   or session_restorer_report is not None
+-                                  or request.get('fingerprint')):
++                                  or request.get('fingerprint') or request.get('focus_pen')):
+             # Keep every original module intact. Append only absent hashes;
+             # rebuilding from a previously integrated addon stays idempotent.
+             hashes = addon_hashes(addon, work / 'signed-addon', request.get('audio_system_plugins', ()),
+diff --git a/scripts/unixnu/runtime.py b/scripts/unixnu/runtime.py
+index 19f84f4..ffba060 100644
+--- a/scripts/unixnu/runtime.py
++++ b/scripts/unixnu/runtime.py
+@@ -149,7 +149,7 @@ def prepare(ctx, kernel_build=False):
+             raise Error('QcaBluetooth source missing; run unixnu fetch')
+         request['bluetooth_component'] = str(bluetooth.path.resolve())
+     if (not seed.is_file() or not trust or (want_addon and not addon) or spec.get('wifi_tool') or spec.get('bluetooth_tool') or spec.get('appsync') or
+-            spec.get('firmware_tools') or spec.get('fingerprint') or want_apple_auth):
++            spec.get('firmware_tools') or spec.get('fingerprint') or spec.get('focus_pen') or want_apple_auth):
+         source = Ipsw(ctx)
+         if not seed.is_file() or (want_addon and not addon) or spec.get('wifi_launchd_cache') or spec.get('bluetooth_tool') or spec.get('appsync') or want_apple_auth:
+             request['os_image'] = str(source.disk_image('OS'))
