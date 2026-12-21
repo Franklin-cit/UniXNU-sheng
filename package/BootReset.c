@@ -41,6 +41,7 @@ static uint64_t psci(uint64_t fid, uint64_t a1) {
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static int platform_off_available, platform_reset_available;
+static void boot_reset_clear_bootloader(void);
 static int platform_power_invoke(uint32_t fid) {
   const int64_t status = (int64_t)psci(fid, 0);
   // A completed PSCI transition never returns to this kernel.
@@ -50,6 +51,9 @@ static int platform_power_invoke(uint32_t fid) {
 static int platform_halt_restart(unsigned type) {
   IOLog("[power] platform request %u off=%d reset=%d\n", type,
         platform_off_available, platform_reset_available);
+  if (type == kPERestartCPU || type == kPEHaltCPU) {
+    boot_reset_clear_bootloader();
+  }
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,
                              platform_power_invoke);
 }
@@ -128,6 +132,19 @@ int boot_reset_probe(char *text, unsigned cap) {
   return writable ? 0 : 1;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Persistent single-page SPMI write channel for lock-free reboot-reason clear on clean restart/shutdown.
+static volatile uint32_t *saved_sdam_chn;
+static uint8_t saved_normal_cell;
+
+static void boot_reset_clear_bootloader(void) {
+  if (!saved_sdam_chn) return;
+  saved_sdam_chn[BR_WDATA0 / 4] = saved_normal_cell;
+  saved_sdam_chn[BR_CMD / 4] = br_cmd(BR_OP_EXT_WRITEL, BR_REBOOT_CELL, 0);
+  (void)br_wait(saved_sdam_chn);
+}
+#endif
+
 // Writes "bootloader" into the reboot-reason cell and verifies it, without restarting. Done once early in an unattended run, it sends every
 // later restart to fastboot: the timed one below, a watchdog bite, or a long press of the power key.
 int boot_reset_mark_bootloader(char *text, unsigned cap) {
@@ -137,6 +154,18 @@ int boot_reset_mark_bootloader(char *text, unsigned cap) {
   if (rc) {snprintf(text, cap, "mark refused: open=%d find=%d", rc, m.find); unmap_all(&m); return rc;}
   if (m.f.owner != m.a.ee) {snprintf(text, cap, "mark refused: apid %d is owned by EE %d", m.f.apid, m.f.owner); unmap_all(&m); return 5;}
   rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (!rc && !saved_sdam_chn) {
+    saved_normal_cell = (uint8_t)(before & ~BR_REBOOT_MASK);
+    const uint64_t mask = boot_reset_page_size() - 1u;
+    const uint64_t phys = (uint64_t)SpmiChnls + (uint64_t)BR_CHNL_APID_STRIDE * (uint64_t)m.f.apid;
+    const uint64_t off = phys & mask;
+    const uint64_t base = phys & ~mask;
+    volatile uint8_t *va = (volatile uint8_t *)ml_io_map(
+        (vm_offset_t)base, (vm_size_t)boot_reset_page_round(off + BR_CHNL_APID_STRIDE));
+    if (va) saved_sdam_chn = (volatile uint32_t *)(va + off);
+  }
+#endif
   snprintf(text, cap, "mark: cell %02x -> %02x rc=%d", before, after, rc);
   unmap_all(&m);
   return rc ? 10 + rc : 0;

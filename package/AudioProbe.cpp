@@ -93,19 +93,23 @@ constexpr uint32_t kIntentSize = GPR_MAX_PACKET, kIntentCount = 20, kRing = 16, 
 constexpr uint32_t kPort = 0x2001;                   // our GPR port; every answer comes back to it
 constexpr uint32_t kRate = SHENG_AUDIO_RATE, kChannels = SHENG_AUDIO_OUT_CHANNELS, kMaxPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
 constexpr uint32_t kMaxPeriodBytes = kMaxPeriodFrames * kChannels * 2, kSlots = 8, kBufferBytes = 64 * 1024, kRingFrames = SHENG_AUDIO_RING_FRAMES;
-// Default period/in-flight/lead parameters. On macOS, timebase-hz=24000000 + timebase-user=1 keeps CoreAudio's host clock
-// locked to 24 MHz without the 19.2 MHz drift that forced iOS's 300 ms cushion, so 1 ms periods (2 in-flight) with fixed
-// 6 ms output / 5 ms input safety offsets achieve low latency while remaining overrideable via boot-args
-// (audio-period-ms / audio-inflight / audio-lead-ms / audio-in-lead-ms).
+// With the macOS host clock locked to 24 MHz, CoreAudio uses 6 ms output and 5 ms input safety offsets.
+// Playback and capture share one period. At 48 kHz a 1 ms mono S16 slot is 96 bytes,
+// so every other read starts off the Hexagon shared-memory endpoint's 64-byte boundary.
+// A 2 ms slot is 192 bytes. Stereo playback alone already has this stride at 1 ms.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-constexpr uint32_t kDefaultPeriodMs = 1, kDefaultInFlight = 2, kDefaultLeadMs = 6, kDefaultInLeadMs = 5;
+constexpr uint32_t kDefaultPeriodMs = 1, kDefaultMicPeriodMs = 2;
+constexpr uint32_t kDefaultInFlight = 2, kDefaultLeadMs = 6, kDefaultInLeadMs = 5;
 #else
-constexpr uint32_t kDefaultPeriodMs = 10, kDefaultInFlight = 4, kDefaultLeadMs = 300, kDefaultInLeadMs = 20;
+constexpr uint32_t kDefaultPeriodMs = 10, kDefaultMicPeriodMs = kDefaultPeriodMs;
+constexpr uint32_t kDefaultInFlight = 4, kDefaultLeadMs = 300, kDefaultInLeadMs = 20;
 #endif
 constexpr uint32_t kKeepMs = 5000;
 // Capture periods (mono) live in the second half of the DSP buffer; the microphone graphs start in this order and stop in reverse.
 constexpr uint32_t kMaxCapBytes = kMaxPeriodFrames * 2, kCapOffset = 32 * 1024, kCapSlots = 8;
 constexpr uint32_t kCfgOffset = 16 * 1024, kCfgBytes = 16 * 1024;
+static_assert(kCapOffset % 64 == 0 && (kDefaultMicPeriodMs * (kRate / 1000u) * sizeof(int16_t)) % 64 == 0,
+              "Default microphone slots must start on Hexagon cache lines");
 static_assert(kMaxPeriodBytes * kSlots <= kCfgOffset && kCfgOffset + kCfgBytes <= kCapOffset &&
               kCapOffset + kMaxCapBytes * kCapSlots <= kBufferBytes, "DSP ranges overlap");
 const uint32_t kMicUp[2] = {AR_SG_MIC, AR_SG_CAPTURE}, kMicDown[2] = {AR_SG_CAPTURE, AR_SG_MIC};
@@ -2086,7 +2090,8 @@ extern "C" void sheng_audio_probe(void) {
     gAudio.atten = 30;
     PE_parse_boot_argn("audio-tone-ms", &gAudio.toneMs, sizeof gAudio.toneMs);
     PE_parse_boot_argn("audio-atten", &gAudio.atten, sizeof gAudio.atten);
-    uint32_t periodMs = kDefaultPeriodMs, inFlight = kDefaultInFlight, leadMs = kDefaultLeadMs, inLeadMs = kDefaultInLeadMs;
+    uint32_t periodMs = (mode & 4) ? kDefaultMicPeriodMs : kDefaultPeriodMs;
+    uint32_t inFlight = kDefaultInFlight, leadMs = kDefaultLeadMs, inLeadMs = kDefaultInLeadMs;
     PE_parse_boot_argn("audio-period-ms", &periodMs, sizeof periodMs);
     PE_parse_boot_argn("audio-inflight", &inFlight, sizeof inFlight);
     PE_parse_boot_argn("audio-lead-ms", &leadMs, sizeof leadMs);
