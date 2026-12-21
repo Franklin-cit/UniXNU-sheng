@@ -814,6 +814,18 @@ extern "C" void sheng_touch_post_display_wake(void) {
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchIrqEvents);
 }
+static int gTouchChargerState = -1;
+extern "C" void sheng_touch_lid_changed(void) {
+    __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+}
+extern "C" void sheng_touch_charger_changed(int online) {
+    const int val = online ? 1 : 0;
+    if (__atomic_exchange_n(&gTouchChargerState, val, __ATOMIC_ACQ_REL) != val) {
+        __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gTouchIrqEvents);
+    }
+}
 static bool armTouchIrq(Session &s) {
     gTouchPin = reinterpret_cast<volatile uint32_t *>(s.tlmmIrq.va);
     uint32_t cfg = gTouchPin[0x8 / 4];
@@ -1079,6 +1091,17 @@ static void touchThread(void *, wait_result_t) {
         bool staleDrained = false;
         bool staleRedozed = false;
         bool skipWait = false;
+        int appliedCharger = -1;
+        const auto applyChargerMode = [&]() {
+            if (!s->chip.map || touchResting()) return;
+            const int online = __atomic_load_n(&gTouchChargerState, __ATOMIC_ACQUIRE);
+            if (online >= 0 && online != appliedCharger) {
+                const uint8_t cmd[2] = { static_cast<uint8_t>(online ? 0x53u : 0x51u), 0x00u };
+                if (nvt_write(&s->chip, s->chip.map->event_buf + NVT_EVENT_HOST_CMD, cmd, sizeof(cmd)) == 0)
+                    appliedCharger = online;
+            }
+        };
+        applyChargerMode();
         for (;;) {
             if (irqArmed && !skipWait) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -1143,6 +1166,7 @@ static void touchThread(void *, wait_result_t) {
                     native_touch_wake_diag[4] = static_cast<uint32_t>(wr);
                     native_touch_wake_diag[5] = winfo.fw_ver;
                     lastCounter = 0xffffffffu;
+                    appliedCharger = -1;
                     consecutiveStale = 0;
                     staleDrained = false;
                     staleRedozed = false;
@@ -1153,6 +1177,7 @@ static void touchThread(void *, wait_result_t) {
                 }
                 skipWait = true;
             }
+            applyChargerMode();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             if (penStrokeState.inRange) {
                 const uint64_t wakeNs = penTicksToNs(mach_absolute_time());
