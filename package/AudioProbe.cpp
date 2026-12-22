@@ -9,8 +9,8 @@
 //      (ShengAudioReach.c), buffer mapping
 //   6  the audio service (ShengAudioService.cpp) that iOS's audio server plug-in opens; with audio=2 a 750 Hz test tone plays first
 //      for audio-tone-ms (default 1500), attenuated by audio-atten dB (default 30)
-// Then the thread serves the plug-in: on start it powers the amplifiers up, prepares and starts both graphs and keeps four 10 ms
-// periods queued at the DSP, each copied from the shared playback ring (ShengAudioAbi.h) as the previous one returns; on stop it stops
+// Then the thread serves the plug-in: on start it powers the amplifiers up, prepares and starts both graphs and queues periods
+// at the DSP, each copied from the shared playback ring (ShengAudioAbi.h) as the previous one returns; on stop it stops
 // the graphs and powers the amplifiers down. Once the microphone test passed, input requests start and stop the capture graphs the same
 // way, and each returned capture period is copied into the shared capture ring. Waiting happens only on this thread: the DSP thread's
 // callbacks copy each answer into a ring and wake it.
@@ -1792,7 +1792,7 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     IOSleep(300);
     wr32(tx, 0x400, rd32(tx, 0x400) & ~0x10u);   // unmute after the analog path's settling time
     gAudio.micHardwareReady = true;
-    // Read 200 periods (2 s) through four buffers in the second half of the DSP buffer.
+    // Read 200 periods from the capture slots in the second half of the DSP buffer.
     uint64_t sum = 0, samples = 0;
     int32_t peak = 0, nonzero = 0;
     uint32_t asked = 0, back = 0;

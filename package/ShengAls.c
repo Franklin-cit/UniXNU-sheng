@@ -18,6 +18,13 @@
  * [8] last millilux, [9] smoothed millinits, [10] last target nits, [11] backlight updates applied,
  * [12] suppressed samples (display off), [13] manual overrides, [14] display active, [15] tx errors. */
 volatile int32_t native_als_stats[16];
+/* [0] qmi resp count, [1] last qmi resp (result<<16|error), [2] als_suid.low lo32,
+ * [3] als_suid.high lo32, [4] last ind src_suid.low lo32, [5] suid mismatch count,
+ * [6] total sub-events seen, [7] last error event code, [8..15] ring of last 8 msg_ids. */
+volatile uint32_t native_als_ev_stats[16];
+char native_als_pkt_log[640];
+static uint32_t gAlsPktPos;
+static uint32_t gAlsPktCount;
 
 extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg) __attribute__((weak_import));
 extern int sheng_qrtr_register_port(uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context);
@@ -49,6 +56,53 @@ typedef struct {
 } ShengAlsState;
 
 static ShengAlsState gAls;
+
+static void pkt_put_ch(char c)
+{
+    if (gAlsPktPos + 1u < sizeof(native_als_pkt_log)) {
+        native_als_pkt_log[gAlsPktPos++] = c;
+        native_als_pkt_log[gAlsPktPos] = '\0';
+    }
+}
+
+static void pkt_put_dec(uint32_t v)
+{
+    char tmp[12];
+    unsigned n = 0;
+    if (v == 0u) { pkt_put_ch('0'); return; }
+    while (v > 0u && n < sizeof tmp) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n > 0u) pkt_put_ch(tmp[--n]);
+}
+
+static void pkt_put_hex32(uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 28; i >= 0; i -= 4) pkt_put_ch(hex[(v >> i) & 0xfu]);
+}
+
+static void pkt_put_hex_bytes(const uint8_t *p, uint32_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (uint32_t i = 0; i < n; i++) {
+        pkt_put_ch(hex[p[i] >> 4]);
+        pkt_put_ch(hex[p[i] & 0xfu]);
+    }
+}
+
+static void pkt_log_event(uint32_t msg_id, uint32_t src_lo, uint32_t plen, const uint8_t *pay)
+{
+    if (gAlsPktCount >= 16u || gAlsPktPos + 48u >= sizeof(native_als_pkt_log)) return;
+    if (gAlsPktCount > 0u) pkt_put_ch(' ');
+    pkt_put_dec(msg_id);
+    pkt_put_ch(':');
+    pkt_put_hex32(src_lo);
+    pkt_put_ch(':');
+    pkt_put_dec(plen);
+    pkt_put_ch(':');
+    const uint32_t cpy = plen < 12u ? plen : 12u;
+    pkt_put_hex_bytes(pay, cpy);
+    gAlsPktCount++;
+}
 
 static int str_eq(const char *a, const char *b)
 {
@@ -119,6 +173,14 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
     (void)node;
     (void)from_port;
     if (!gAls.mode || !data || !length) return;
+    if (data[0] == QSH_QMI_TYPE_RESP) {
+        uint32_t res_err = 0;
+        native_als_ev_stats[0] = native_als_ev_stats[0] + 1u;
+        if (qsh_qmi_extract_resp_err(data, length, &res_err) == 0) {
+            native_als_ev_stats[1] = res_err;
+        }
+        return;
+    }
     if (data[0] != QSH_QMI_TYPE_IND) return;
 
     const uint8_t *pb = NULL;
@@ -135,6 +197,15 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         native_als_stats[5]++;
         return;
     }
+    native_als_ev_stats[4] = (uint32_t)ev.src_suid.low;
+    if (ev.error_code) native_als_ev_stats[7] = ev.error_code;
+    const uint32_t rec = ev.ev_count < 8u ? ev.ev_count : 8u;
+    for (uint32_t i = 0; i < rec; i++) {
+        const uint32_t seq = native_als_ev_stats[6];
+        native_als_ev_stats[8u + (seq & 7u)] = ev.ev_msg_ids[i];
+        native_als_ev_stats[6] = seq + 1u;
+        pkt_log_event(ev.ev_msg_ids[i], (uint32_t)ev.src_suid.low, ev.ev_plens[i], ev.ev_pay[i]);
+    }
 
     const uint32_t mseq = __atomic_load_n(&gAls.manual_seq, __ATOMIC_ACQUIRE);
     if (mseq != gAls.seen_manual_seq) {
@@ -147,6 +218,9 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
     gAls.ctrl.display_active = (uint8_t)active;
 
     if (ev.has_suid_resp && str_eq(ev.suid_data_type, SHENG_ALS_DATA_TYPE)) {
+        native_als_ev_stats[2] = (uint32_t)ev.found_suid.low;
+        native_als_ev_stats[3] = (uint32_t)ev.found_suid.high;
+        if (ev.found_suid.low == 0u && ev.found_suid.high == 0u) return;
         gAls.als_suid = ev.found_suid;
         gAls.has_suid = 1;
         native_als_stats[1] = 4;
@@ -154,6 +228,10 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         return;
     }
 
+    if (ev.has_sensor_data && ev.data_count >= 1u && gAls.has_suid && !qsh_suid_eq(ev.src_suid, gAls.als_suid)) {
+        native_als_ev_stats[5] = native_als_ev_stats[5] + 1u;
+        return;
+    }
     if (ev.has_sensor_data && ev.data_count >= 1u && gAls.has_suid && qsh_suid_eq(ev.src_suid, gAls.als_suid)) {
         if (!active) {
             native_als_stats[12]++;
@@ -248,6 +326,10 @@ void sheng_als_attach(void)
     native_als_stats[2] = -1;
     native_als_stats[3] = -1;
     native_als_stats[14] = 1;
+    for (unsigned i = 0; i < 16u; ++i) native_als_ev_stats[i] = 0u;
+    gAlsPktPos = 0u;
+    gAlsPktCount = 0u;
+    native_als_pkt_log[0] = '\0';
     if (!mode) return;
 
     if (sheng_qrtr_register_port(0u, 0u, SHENG_ALS_CLIENT_PORT, als_receive, NULL) != 0) {
