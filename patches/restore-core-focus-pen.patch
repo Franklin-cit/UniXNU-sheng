@@ -2,7 +2,7 @@ diff --git a/scripts/build-boot-runtime.py b/scripts/build-boot-runtime.py
 index 0ddd1ef..70ae642 100644
 --- a/scripts/build-boot-runtime.py
 +++ b/scripts/build-boot-runtime.py
-@@ -770,13 +770,25 @@ def main():
+@@ -769,12 +769,24 @@ def main():
              candidate.replace(addon)
          if request.get('fingerprint'):
              addon = build_fingerprint_runtime(request, addon, work, out)
@@ -23,7 +23,6 @@ index 0ddd1ef..70ae642 100644
                                    or absent_report is not None or music_report is not None or ids_report is not None
                                    or airdrop_report is not None or corefp_report is not None
                                    or power_bridge_report is not None
-                                   or session_restorer_report is not None
 -                                  or request.get('fingerprint')):
 +                                  or request.get('fingerprint') or request.get('focus_pen')):
              # Keep every original module intact. Append only absent hashes;
@@ -33,7 +32,7 @@ diff --git a/scripts/unixnu/runtime.py b/scripts/unixnu/runtime.py
 index 19f84f4..ffba060 100644
 --- a/scripts/unixnu/runtime.py
 +++ b/scripts/unixnu/runtime.py
-@@ -149,7 +149,7 @@ def prepare(ctx, kernel_build=False):
+@@ -151,7 +151,7 @@ def prepare(ctx, kernel_build=False):
              raise Error('QcaBluetooth source missing; run unixnu fetch')
          request['bluetooth_component'] = str(bluetooth.path.resolve())
      if (not seed.is_file() or not trust or (want_addon and not addon) or spec.get('wifi_tool') or spec.get('bluetooth_tool') or spec.get('appsync') or
